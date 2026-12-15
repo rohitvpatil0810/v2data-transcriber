@@ -44,6 +44,9 @@ export default {
 
 				if (Array.isArray(body.segments) && body.segments.length > 0) {
 					// Streaming path: backend-segmented WAV audio pumped into Nova-3.
+					console.log(
+						`[worker] mode=nova-segments segments=${body.segments.length} sampleRate=${body.sampleRate ?? 16000} language=${body.language ?? 'auto'}`,
+					);
 					const transcription = await transcribeSegmentsWithNova(
 						{ segments: body.segments, sampleRate: body.sampleRate, language: body.language },
 						env,
@@ -52,12 +55,19 @@ export default {
 					detectedLanguage = transcription.detectedLanguage;
 				} else if (body.audioUrl) {
 					// Legacy path: whole-file URL transcribed with Whisper.
+					console.log('[worker] mode=legacy-whisper');
 					fullTranscript = await transcribeAudio(body.audioUrl, env);
 				} else {
 					return new Response('Missing audioUrl or segments', { status: 400 });
 				}
 
+				console.log(
+					`[worker] transcription done transcriptChars=${fullTranscript.length} detectedLanguage=${detectedLanguage ?? 'unknown'}`,
+				);
 				const { title, structuredNotes } = await generateStructuredNotes(fullTranscript, env);
+				console.log(
+					`[worker] notes done titleLength=${title.length} notesLength=${structuredNotes.length}`,
+				);
 
 				return new Response(JSON.stringify({ title, structuredNotes, fullTranscript, detectedLanguage }), {
 					status: 200,

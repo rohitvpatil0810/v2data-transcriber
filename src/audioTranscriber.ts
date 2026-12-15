@@ -80,12 +80,16 @@ export async function transcribeAudio(audioUrl: string, env: Env): Promise<strin
 
 	const chunks = streamAudioChunks(response.body);
 	let transcript = '';
+	let chunkCount = 0;
+	let totalBytes = 0;
 	let nextChunk = chunks.next();
 	while (true) {
 		const current = await nextChunk;
 		if (current.done) break;
 		// Start pulling the next chunk now; it downloads while this one transcribes.
 		nextChunk = chunks.next();
+		chunkCount++;
+		totalBytes += current.value.byteLength;
 
 		let chunkTranscript = '';
 		try {
@@ -95,5 +99,8 @@ export async function transcribeAudio(audioUrl: string, env: Env): Promise<strin
 		}
 		transcript += chunkTranscript;
 	}
+	console.log(
+		`audioTranscriber: done chunks=${chunkCount} audioBytes=${totalBytes} transcriptChars=${transcript.length}`,
+	);
 	return transcript;
 }

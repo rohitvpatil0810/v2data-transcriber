@@ -26,6 +26,14 @@ describe('parseStructuredNotesResponse', () => {
 		});
 	});
 
+	it('salvages title and notes from JSON truncated at max_tokens', () => {
+		const raw = '{"title":"Budget review: spend up","structuredNotes":"Spend is up.\\n\\n- Hold the January campaign.';
+		expect(parseStructuredNotesResponse(raw)).toEqual({
+			title: 'Budget review: spend up',
+			structuredNotes: 'Spend is up.\n\n- Hold the January campaign.',
+		});
+	});
+
 	it('falls back to deriving a title from the first heading', () => {
 		const raw = '## Budget Review\n\nSpend is up 12 percent.';
 		expect(parseStructuredNotesResponse(raw)).toEqual({

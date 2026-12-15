@@ -113,6 +113,9 @@ export async function transcribeSegmentsWithNova(
 		aiInput.language = input.language;
 	}
 
+	console.log(
+		`novaTranscriber: connecting model=${NOVA_MODEL} segments=${segments.length} sampleRate=${sampleRate} language=${aiInput.language ?? 'auto-detect'}`,
+	);
 	const ai = env.AI as unknown as NovaAiLike;
 	const connectResponse = await ai.run(NOVA_MODEL, aiInput, { websocket: true });
 	const ws = (connectResponse as { webSocket?: WebSocket }).webSocket;
@@ -165,6 +168,7 @@ export async function transcribeSegmentsWithNova(
 				throw new Error(`Failed to fetch audio segment ${segment.index}: ${audioResponse.status}`);
 			}
 			const pcm = extractPcmData(new Uint8Array(await audioResponse.arrayBuffer()));
+			console.log(`novaTranscriber: segment ${segment.index} fetched pcmBytes=${pcm.byteLength}`);
 			for (let offset = 0; offset < pcm.byteLength; offset += SEND_CHUNK_BYTES) {
 				if (socketError) throw socketError;
 				ws.send(pcm.subarray(offset, offset + SEND_CHUNK_BYTES));
@@ -190,8 +194,12 @@ export async function transcribeSegmentsWithNova(
 		}
 	}
 
+	const fullTranscript = finalParts.join(' ').replace(/\s+/g, ' ').trim();
+	console.log(
+		`novaTranscriber: done finalParts=${finalParts.length} transcriptChars=${fullTranscript.length} detectedLanguage=${detectedLanguage ?? 'unknown'}`,
+	);
 	return {
-		fullTranscript: finalParts.join(' ').replace(/\s+/g, ' ').trim(),
+		fullTranscript,
 		detectedLanguage,
 	};
 }
