@@ -74,11 +74,24 @@ export function extractPcmData(wav: Uint8Array): Uint8Array {
 
 interface NovaResultMessage {
 	type?: string;
+	start?: number;
+	duration?: number;
 	is_final?: boolean;
+	speech_final?: boolean;
 	channel?: {
 		detected_language?: string;
 		alternatives?: Array<{ transcript?: string }>;
 	};
+}
+
+/**
+ * True when final results have covered (nearly) all streamed audio.
+ * Nova-3 does not reliably close the socket after CloseStream — it may
+ * keep the session open waiting for more audio — so completion is detected
+ * from the end position of final results instead of the close event.
+ */
+export function isTranscriptionComplete(lastFinalEndSec: number, expectedDurationSec: number): boolean {
+	return expectedDurationSec > 0 && lastFinalEndSec >= expectedDurationSec - 2;
 }
 
 async function drainSocket(ws: WebSocket): Promise<void> {
@@ -128,13 +141,24 @@ export async function transcribeSegmentsWithNova(
 	let detectedLanguage: string | null = null;
 	let socketError: Error | null = null;
 	let closeStreamSent = false;
+	let finished = false;
+	let totalPcmBytes = 0;
+	let lastFinalEndSec = 0;
+	let expectedDurationSec = 0;
+	let lastMessageAt = Date.now();
 
 	let resolveClosed!: () => void;
 	const closed = new Promise<void>((resolve) => {
 		resolveClosed = resolve;
 	});
+	const finish = () => {
+		if (finished) return;
+		finished = true;
+		resolveClosed();
+	};
 
 	ws.addEventListener('message', (event: MessageEvent) => {
+		lastMessageAt = Date.now();
 		try {
 			const data = JSON.parse(String(event.data)) as NovaResultMessage;
 			if (data.type !== 'Results') return;
@@ -144,6 +168,12 @@ export async function transcribeSegmentsWithNova(
 			const transcript = data.channel?.alternatives?.[0]?.transcript ?? '';
 			if (data.is_final && transcript) {
 				finalParts.push(transcript);
+				if (typeof data.start === 'number' && typeof data.duration === 'number') {
+					lastFinalEndSec = Math.max(lastFinalEndSec, data.start + data.duration);
+				}
+				if (closeStreamSent && isTranscriptionComplete(lastFinalEndSec, expectedDurationSec)) {
+					finish();
+				}
 			}
 		} catch {
 			// Ignore non-JSON or malformed messages.
@@ -151,13 +181,13 @@ export async function transcribeSegmentsWithNova(
 	});
 	ws.addEventListener('error', () => {
 		socketError ??= new Error('Nova-3 STT WebSocket error');
-		if (!closeStreamSent) resolveClosed();
+		if (!closeStreamSent) finish();
 	});
 	ws.addEventListener('close', () => {
 		if (!closeStreamSent) {
 			socketError ??= new Error('Nova-3 STT WebSocket closed unexpectedly');
 		}
-		resolveClosed();
+		finish();
 	});
 
 	try {
@@ -169,6 +199,7 @@ export async function transcribeSegmentsWithNova(
 			}
 			const pcm = extractPcmData(new Uint8Array(await audioResponse.arrayBuffer()));
 			console.log(`novaTranscriber: segment ${segment.index} fetched pcmBytes=${pcm.byteLength}`);
+			totalPcmBytes += pcm.byteLength;
 			for (let offset = 0; offset < pcm.byteLength; offset += SEND_CHUNK_BYTES) {
 				if (socketError) throw socketError;
 				ws.send(pcm.subarray(offset, offset + SEND_CHUNK_BYTES));
@@ -176,13 +207,38 @@ export async function transcribeSegmentsWithNova(
 			}
 		}
 
-		closeStreamSent = true;
-		ws.send(JSON.stringify({ type: 'CloseStream' }));
+		// Mono linear16: 2 bytes per sample frame.
+		expectedDurationSec = totalPcmBytes / (sampleRate * 2);
+		console.log(
+			`novaTranscriber: all segments pumped pcmBytes=${totalPcmBytes} expectedDurationSec=${expectedDurationSec.toFixed(1)} lastFinalEndSec=${lastFinalEndSec.toFixed(1)} finals=${finalParts.length}`,
+		);
 
-		const timeout = new Promise<never>((_, reject) => {
-			setTimeout(() => reject(new Error('Timed out waiting for Nova-3 to finish')), SOCKET_CLOSE_TIMEOUT_MS);
-		});
-		await Promise.race([closed, timeout]);
+		if (!isTranscriptionComplete(lastFinalEndSec, expectedDurationSec)) {
+			closeStreamSent = true;
+			ws.send(JSON.stringify({ type: 'CloseStream' }));
+
+			// Fallback completion: if the server goes idle after CloseStream
+			// (caught up and waiting for audio that will not come), finish.
+			const armIdleCheck = () => {
+				if (finished) return;
+				setTimeout(() => {
+					if (finished) return;
+					if (finalParts.length > 0 && Date.now() - lastMessageAt >= 20_000) {
+						console.log('novaTranscriber: completing on inactivity after CloseStream');
+						finish();
+					} else {
+						armIdleCheck();
+					}
+				}, 5_000);
+			};
+			armIdleCheck();
+
+			const timeoutMs = Math.min(900_000, Math.max(SOCKET_CLOSE_TIMEOUT_MS, expectedDurationSec * 2000));
+			const timeout = new Promise<never>((_, reject) => {
+				setTimeout(() => reject(new Error('Timed out waiting for Nova-3 to finish')), timeoutMs);
+			});
+			await Promise.race([closed, timeout]);
+		}
 		if (socketError && finalParts.length === 0) {
 			throw socketError;
 		}
