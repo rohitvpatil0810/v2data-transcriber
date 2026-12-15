@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { transcribeAudio } from './audioTranscriber';
+import { transcribeSegmentsWithNova, type TranscriptionSegmentInput } from './novaTranscriber';
 import { generateStructuredNotes } from './structuredNotesGenerator';
 
 /**
@@ -31,19 +32,34 @@ export default {
 					return new Response('Unsupported Content-Type', { status: 400 });
 				}
 
-				const body: { audioUrl: string } = await request.json();
+				const body: {
+					audioUrl?: string;
+					segments?: TranscriptionSegmentInput[];
+					sampleRate?: number;
+					language?: string;
+				} = await request.json();
 
-				if (!body.audioUrl) {
-					return new Response('Missing audioUrl', { status: 400 });
+				let fullTranscript: string;
+				let detectedLanguage: string | null = null;
+
+				if (Array.isArray(body.segments) && body.segments.length > 0) {
+					// Streaming path: backend-segmented WAV audio pumped into Nova-3.
+					const transcription = await transcribeSegmentsWithNova(
+						{ segments: body.segments, sampleRate: body.sampleRate, language: body.language },
+						env,
+					);
+					fullTranscript = transcription.fullTranscript;
+					detectedLanguage = transcription.detectedLanguage;
+				} else if (body.audioUrl) {
+					// Legacy path: whole-file URL transcribed with Whisper.
+					fullTranscript = await transcribeAudio(body.audioUrl, env);
+				} else {
+					return new Response('Missing audioUrl or segments', { status: 400 });
 				}
-
-				const audioUrl = body.audioUrl;
-
-				const fullTranscript = await transcribeAudio(audioUrl, env);
 
 				const { title, structuredNotes } = await generateStructuredNotes(fullTranscript, env);
 
-				return new Response(JSON.stringify({ title, structuredNotes, fullTranscript }), {
+				return new Response(JSON.stringify({ title, structuredNotes, fullTranscript, detectedLanguage }), {
 					status: 200,
 					headers: { 'Content-Type': 'application/json' },
 				});
