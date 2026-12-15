@@ -1,25 +1,39 @@
-/**
- * Fetches the audio file from the provided URL and splits it into chunks.
- * This function explicitly follows redirects.
- *
- * @param audioUrl - The URL of the audio file.
- * @returns An array of ArrayBuffers, each representing a chunk of the audio.
- */
-async function getAudioChunks(audioUrl: string): Promise<ArrayBuffer[]> {
-	const response = await fetch(audioUrl, { redirect: 'follow' });
-	if (!response.ok) {
-		throw new Error(`Failed to fetch audio: ${response.status}`);
-	}
-	const arrayBuffer = await response.arrayBuffer();
+const AUDIO_CHUNK_SIZE_BYTES = 1024 * 1024; // 1MB
 
-	// Example: Split the audio into 1MB chunks.
-	const chunkSize = 1024 * 1024; // 1MB
-	const chunks: ArrayBuffer[] = [];
-	for (let i = 0; i < arrayBuffer.byteLength; i += chunkSize) {
-		const chunk = arrayBuffer.slice(i, i + chunkSize);
-		chunks.push(chunk);
+/**
+ * Yields fixed-size audio chunks from a response body as bytes arrive.
+ * Only the current partial chunk is buffered, so memory stays bounded by
+ * roughly one chunk regardless of the total file size.
+ */
+export async function* streamAudioChunks(
+	body: ReadableStream<Uint8Array>,
+	chunkSize: number = AUDIO_CHUNK_SIZE_BYTES,
+): AsyncGenerator<ArrayBuffer> {
+	const reader = body.getReader();
+	let leftover = new Uint8Array(0);
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (!value || value.byteLength === 0) continue;
+
+			const merged = new Uint8Array(leftover.byteLength + value.byteLength);
+			merged.set(leftover);
+			merged.set(value, leftover.byteLength);
+
+			let offset = 0;
+			while (merged.byteLength - offset >= chunkSize) {
+				yield merged.slice(offset, offset + chunkSize).buffer as ArrayBuffer;
+				offset += chunkSize;
+			}
+			leftover = merged.slice(offset);
+		}
+		if (leftover.byteLength > 0) {
+			yield leftover.buffer as ArrayBuffer;
+		}
+	} finally {
+		reader.releaseLock();
 	}
-	return chunks;
 }
 
 /**
@@ -46,20 +60,36 @@ async function transcribeChunk(chunkBuffer: ArrayBuffer, env: Env): Promise<stri
 }
 
 /**
- * Fetches an audio file from the given URL, splits it into chunks, and
- * transcribes each chunk using the Whisper-large-v3-turbo model.
+ * Streams the audio file from the given URL and transcribes chunk by chunk.
+ * The next chunk is fetched while the current one is being transcribed, so
+ * neither the whole audio file nor all chunks are held in memory at once.
+ * Only the accumulated transcript text is retained.
  *
  * @param audioUrl - The URL of the audio file to transcribe.
  * @param env - The Cloudflare Worker environment, including the AI binding.
  * @returns The full transcription text from the model.
  */
 export async function transcribeAudio(audioUrl: string, env: Env): Promise<string> {
-	const audioChunks: ArrayBuffer[] = await getAudioChunks(audioUrl);
+	const response = await fetch(audioUrl, { redirect: 'follow' });
+	if (!response.ok) {
+		throw new Error(`Failed to fetch audio: ${response.status}`);
+	}
+	if (!response.body) {
+		throw new Error('Failed to fetch audio: empty response body');
+	}
+
+	const chunks = streamAudioChunks(response.body);
 	let transcript = '';
-	for (const chunk of audioChunks) {
+	let nextChunk = chunks.next();
+	while (true) {
+		const current = await nextChunk;
+		if (current.done) break;
+		// Start pulling the next chunk now; it downloads while this one transcribes.
+		nextChunk = chunks.next();
+
 		let chunkTranscript = '';
 		try {
-			chunkTranscript = await transcribeChunk(chunk, env);
+			chunkTranscript = await transcribeChunk(current.value, env);
 		} catch (error) {
 			chunkTranscript = '[Error transcribing chunk]\n';
 		}
