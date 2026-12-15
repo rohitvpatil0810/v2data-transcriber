@@ -31,17 +31,16 @@ export interface TranscriptionResult {
 const NOVA_MODEL = '@cf/deepgram/nova-3';
 
 /**
- * The installed @cloudflare/workers-types predates Nova-3, so the typed
- * AI binding rejects the model name. Call it through a loose interface
- * (the same pattern the Agents SDK uses) until wrangler/types are upgraded.
+ * The generated Nova-3 input type describes the batch API (it requires an
+ * `audio` body and has no `sample_rate` field), so the WebSocket call
+ * cannot be expressed through the typed overload. Call through this loose
+ * interface instead — the same pattern the Agents SDK uses for Nova-3.
  */
 interface NovaAiLike {
 	run(model: string, input: Record<string, unknown>, options?: Record<string, unknown>): Promise<unknown>;
 }
 
-function bufferedAmountOf(ws: WebSocket): number {
-	return (ws as WebSocket & { bufferedAmount?: number }).bufferedAmount ?? 0;
-}
+
 const SEND_CHUNK_BYTES = 32 * 1024;
 const MAX_BUFFERED_BYTES = 512 * 1024;
 const SOCKET_CLOSE_TIMEOUT_MS = 120_000;
@@ -84,7 +83,7 @@ interface NovaResultMessage {
 
 async function drainSocket(ws: WebSocket): Promise<void> {
 	let attempts = 0;
-	while (bufferedAmountOf(ws) > MAX_BUFFERED_BYTES) {
+	while (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
 		if (++attempts > 3000) {
 			throw new Error('Timed out waiting for Nova-3 socket to drain');
 		}
