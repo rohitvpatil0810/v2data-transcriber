@@ -1,5 +1,16 @@
 import { describe, it, expect } from 'vitest';
-import { extractPcmData, isTranscriptionComplete } from '../src/novaTranscriber';
+import { connectNovaSocket, extractPcmData, isTranscriptionComplete } from '../src/novaTranscriber';
+
+type NovaAiLike = Parameters<typeof connectNovaSocket>[0];
+
+function fakeSocket(): WebSocket {
+	return {
+		accept() {},
+		send() {},
+		close() {},
+		addEventListener() {},
+	} as unknown as WebSocket;
+}
 
 function wavWithChunks(chunks: Array<{ id: string; data: Uint8Array }>): Uint8Array {
 	const headerSize = 12;
@@ -61,5 +72,49 @@ describe('isTranscriptionComplete', () => {
 
 	it('does not complete with no expected duration', () => {
 		expect(isTranscriptionComplete(0, 0)).toBe(false);
+	});
+});
+
+describe('connectNovaSocket', () => {
+	it('retries when the binding returns no WebSocket', async () => {
+		const ws = fakeSocket();
+		let calls = 0;
+		const ai: NovaAiLike = {
+			run: async () => {
+				calls++;
+				return calls < 3 ? { status: 503 } : { webSocket: ws };
+			},
+		};
+
+		await expect(connectNovaSocket(ai, {}, [0, 0])).resolves.toBe(ws);
+		expect(calls).toBe(3);
+	});
+
+	it('retries when the binding throws', async () => {
+		const ws = fakeSocket();
+		let calls = 0;
+		const ai: NovaAiLike = {
+			run: async () => {
+				calls++;
+				if (calls === 1) throw new Error('upstream unavailable');
+				return { webSocket: ws };
+			},
+		};
+
+		await expect(connectNovaSocket(ai, {}, [0])).resolves.toBe(ws);
+		expect(calls).toBe(2);
+	});
+
+	it('throws after exhausting attempts', async () => {
+		let calls = 0;
+		const ai: NovaAiLike = {
+			run: async () => {
+				calls++;
+				return { status: 500 };
+			},
+		};
+
+		await expect(connectNovaSocket(ai, {}, [0, 0])).rejects.toThrow('did not return a WebSocket');
+		expect(calls).toBe(3);
 	});
 });

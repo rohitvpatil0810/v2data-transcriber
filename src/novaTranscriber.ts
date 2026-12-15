@@ -94,6 +94,48 @@ export function isTranscriptionComplete(lastFinalEndSec: number, expectedDuratio
 	return expectedDurationSec > 0 && lastFinalEndSec >= expectedDurationSec - 2;
 }
 
+/**
+ * Opens the Nova-3 WebSocket, retrying transient upstream failures where
+ * the AI binding returns a response without a socket. Without this, a
+ * single failed allocation fails the whole transcription.
+ */
+export async function connectNovaSocket(
+	ai: NovaAiLike,
+	input: Record<string, string>,
+	retryDelaysMs: number[] = [2_000, 5_000, 10_000, 20_000],
+): Promise<WebSocket> {
+	let lastStatus: unknown = 'unknown';
+	for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+		try {
+			const connectResponse = await ai.run(NOVA_MODEL, input, { websocket: true });
+			const candidate = connectResponse as { webSocket?: WebSocket; status?: number };
+			const ws =
+				candidate?.webSocket ??
+				(candidate && typeof candidate === 'object' && 'send' in candidate
+					? (candidate as unknown as WebSocket)
+					: undefined);
+			if (ws) {
+				if (attempt > 0) {
+					console.log(`novaTranscriber: connected after ${attempt} retry attempt(s)`);
+				}
+				return ws;
+			}
+			lastStatus = candidate?.status ?? 'unknown';
+			console.log(
+				`novaTranscriber: connect attempt ${attempt + 1} returned no WebSocket (status=${lastStatus})`,
+			);
+		} catch (error) {
+			lastStatus = String(error);
+			console.log(`novaTranscriber: connect attempt ${attempt + 1} threw: ${String(error)}`);
+		}
+		const delay = retryDelaysMs[attempt];
+		if (delay !== undefined) {
+			await new Promise((resolve) => setTimeout(resolve, delay));
+		}
+	}
+	throw new Error(`Nova-3 STT did not return a WebSocket after ${retryDelaysMs.length + 1} attempts (last status: ${lastStatus})`);
+}
+
 async function drainSocket(ws: WebSocket): Promise<void> {
 	let attempts = 0;
 	while (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
@@ -130,11 +172,7 @@ export async function transcribeSegmentsWithNova(
 		`novaTranscriber: connecting model=${NOVA_MODEL} segments=${segments.length} sampleRate=${sampleRate} language=${aiInput.language ?? 'auto-detect'}`,
 	);
 	const ai = env.AI as unknown as NovaAiLike;
-	const connectResponse = await ai.run(NOVA_MODEL, aiInput, { websocket: true });
-	const ws = (connectResponse as { webSocket?: WebSocket }).webSocket;
-	if (!ws) {
-		throw new Error('Nova-3 STT did not return a WebSocket');
-	}
+	const ws = await connectNovaSocket(ai, aiInput);
 	ws.accept();
 
 	const finalParts: string[] = [];
