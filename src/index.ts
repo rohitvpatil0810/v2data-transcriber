@@ -41,9 +41,9 @@ export default {
 
 				const fullTranscript = await transcribeAudio(audioUrl, env);
 
-				const structuredNotes = await generateStructuredNotes(fullTranscript, env);
+				const { title, structuredNotes } = await generateStructuredNotes(fullTranscript, env);
 
-				return new Response(JSON.stringify({ structuredNotes, fullTranscript }), {
+				return new Response(JSON.stringify({ title, structuredNotes, fullTranscript }), {
 					status: 200,
 					headers: { 'Content-Type': 'application/json' },
 				});

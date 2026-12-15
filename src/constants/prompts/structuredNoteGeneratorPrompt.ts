@@ -7,14 +7,16 @@ Guidelines:
 3. Maintain the original meaning and tone of the transcription.
 4. If the content contains action items, decisions, or follow-ups, highlight them clearly.
 5. Do not include filler words, disfluencies (e.g., "um", "you know"), or irrelevant tangents.
+6. Also produce a short title for the recording: a concise descriptive summary, at most 10 words, no quotes, no trailing period, written in the same language as the input.
 
 Output Format:
-* Use headings, subheadings, and bullet points.
-* Ensure it's skimmable and usable for reference.
+Respond with a JSON object only, with exactly these keys:
+* "title": the short title from guideline 6.
+* "structuredNotes": the structured notes using headings, subheadings, and bullet points, skimmable and usable for reference, in the same language as the input.
 
 Input:
 "${text}"
 
 Output:
-{Structured notes}
+{"title": "...", "structuredNotes": "..."}
 `;
