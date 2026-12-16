@@ -10,10 +10,10 @@
 		"cf-typegen": "wrangler types"
 	},
 	"devDependencies": {
-		"@cloudflare/vitest-pool-workers": "^0.8.19",
+		"@cloudflare/vitest-plugin": "^1.11.3",
 		"@types/node": "^24.0.14",
 		"typescript": "^5.5.2",
-		"vitest": "~3.2.0",
+		"vitest": "^4.1.0",
 		"wrangler": "^4.173.1"
 	}
 }

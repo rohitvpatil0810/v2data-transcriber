@@ -1,4 +1,5 @@
-import { env, createExecutionContext, waitOnExecutionContext, SELF } from 'cloudflare:test';
+import { env, exports } from 'cloudflare:workers';
+import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { describe, it, expect } from 'vitest';
 import worker from '../src/index';
 
@@ -19,7 +20,7 @@ describe('transcriber worker', () => {
 	});
 
 	it('rejects GET requests with 405 (integration style)', async () => {
-		const response = await SELF.fetch('https://example.com');
+		const response = await exports.default.fetch('https://example.com');
 		expect(response.status).toBe(405);
 		expect(await response.text()).toBe('Only POST requests are allowed');
 	});
