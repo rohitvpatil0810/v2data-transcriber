@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { transcribeAudio } from './audioTranscriber';
+import { handleLiveUpgrade } from './liveRelay';
 import { transcribeSegmentsWithNova, type TranscriptionSegmentInput } from './novaTranscriber';
 import { generateStructuredNotes } from './structuredNotesGenerator';
 
@@ -18,6 +19,14 @@ import { generateStructuredNotes } from './structuredNotesGenerator';
 
 export default {
 	async fetch(request, env, ctx): Promise<Response> {
+		const url = new URL(request.url);
+		if (url.pathname === '/live') {
+			if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+				return new Response('WebSocket upgrade required', { status: 400 });
+			}
+			return handleLiveUpgrade(request, env, ctx);
+		}
+
 		if (request.method === 'POST') {
 			try {
 				// require API Key to access

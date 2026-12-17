@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { connectNovaSocket, extractPcmData, isTranscriptionComplete } from '../src/novaTranscriber';
+import { connectNovaSocket, extractPcmData, isTranscriptionComplete, NovaSession } from '../src/novaTranscriber';
 
 type NovaAiLike = Parameters<typeof connectNovaSocket>[0];
 
@@ -116,5 +116,76 @@ describe('connectNovaSocket', () => {
 
 		await expect(connectNovaSocket(ai, {}, [0, 0])).rejects.toThrow('did not return a WebSocket');
 		expect(calls).toBe(3);
+	});
+});
+
+class FakeSocket {
+	bufferedAmount = 0;
+	sent: unknown[] = [];
+	#handlers = new Map<string, Array<(event: never) => void>>();
+
+	accept() {}
+	send(data: unknown) {
+		this.sent.push(data);
+	}
+	close() {
+		this.emit('close', {});
+	}
+	addEventListener(type: string, callback: (event: never) => void) {
+		const handlers = this.#handlers.get(type) ?? [];
+		handlers.push(callback);
+		this.#handlers.set(type, handlers);
+	}
+	emit(type: string, event: unknown) {
+		for (const callback of this.#handlers.get(type) ?? []) {
+			callback(event as never);
+		}
+	}
+}
+
+describe('NovaSession', () => {
+	it('forwards interim/final events and finishes with the assembled transcript', async () => {
+		const socket = new FakeSocket();
+		const ai: NovaAiLike = {
+			run: async () => ({ webSocket: socket }),
+		};
+		const interim: string[] = [];
+		const finals: string[] = [];
+		const session = await NovaSession.connect(
+			ai,
+			{ sampleRate: 16_000 },
+			{
+				onInterim: (text) => interim.push(text),
+				onFinal: (text) => finals.push(text),
+			},
+		);
+
+		await session.sendPcm(new Uint8Array([1, 2, 3, 4]));
+		expect(socket.sent).toHaveLength(1);
+
+		socket.emit('message', {
+			data: JSON.stringify({
+				type: 'Results',
+				is_final: false,
+				channel: { detected_language: 'en', alternatives: [{ transcript: 'hel' }] },
+			}),
+		});
+		socket.emit('message', {
+			data: JSON.stringify({
+				type: 'Results',
+				start: 0,
+				duration: 1,
+				is_final: true,
+				speech_final: true,
+				channel: { alternatives: [{ transcript: 'hello world' }] },
+			}),
+		});
+
+		const result = await session.finish();
+		expect(interim).toEqual(['hel']);
+		expect(finals).toEqual(['hello world']);
+		expect(result.fullTranscript).toBe('hello world');
+		expect(result.detectedLanguage).toBe('en');
+		session.close();
 	});
 });

@@ -1,13 +1,14 @@
 /**
- * Streams ordered WAV segments to Deepgram Nova-3 over a WebSocket and
- * collects the final transcript plus the detected language.
+ * Streaming transcription with Deepgram Nova-3 over a WebSocket.
+ *
+ * Two callers share one session abstraction:
+ * - Segmented files: ordered WAV segments are pumped into the socket.
+ * - Live relay: PCM frames arrive incrementally from a connected client.
  *
  * The worker opens the model socket with the Workers AI binding
- * (`websocket: true`), pumps each segment's PCM frames (WAV header
- * stripped) into the socket as fast as backpressure allows, then sends a
- * Deepgram CloseStream control message and waits for the remaining final
- * results before the socket closes. Only one segment is held in memory at
- * a time (segments are short, backend-generated WAV files).
+ * (`websocket: true`), sends PCM frames as fast as backpressure allows,
+ * then finishes by CloseStream and/or final-result coverage (the socket
+ * does not reliably close on its own after CloseStream).
  */
 
 export interface TranscriptionSegmentInput {
@@ -36,10 +37,9 @@ const NOVA_MODEL = '@cf/deepgram/nova-3';
  * cannot be expressed through the typed overload. Call through this loose
  * interface instead — the same pattern the Agents SDK uses for Nova-3.
  */
-interface NovaAiLike {
+export interface NovaAiLike {
 	run(model: string, input: Record<string, unknown>, options?: Record<string, unknown>): Promise<unknown>;
 }
-
 
 const SEND_CHUNK_BYTES = 32 * 1024;
 const MAX_BUFFERED_BYTES = 512 * 1024;
@@ -146,6 +146,189 @@ async function drainSocket(ws: WebSocket): Promise<void> {
 	}
 }
 
+export interface NovaSessionEvents {
+	onInterim?: (text: string, detectedLanguage: string | null) => void;
+	onFinal?: (text: string, detectedLanguage: string | null) => void;
+}
+
+/**
+ * One Nova-3 streaming session. Feed PCM with {@link sendPcm}, optionally
+ * observe interim/final utterances, then {@link finish} for the assembled
+ * transcript and detected language.
+ */
+export class NovaSession {
+	readonly sampleRate: number;
+
+	#ws: WebSocket;
+	#events: NovaSessionEvents;
+	#finalParts: string[] = [];
+	#pendingFinalParts: string[] = [];
+	#detectedLanguage: string | null = null;
+	#socketError: Error | null = null;
+	#closeStreamSent = false;
+	#finished = false;
+	#totalPcmBytes = 0;
+	#lastFinalEndSec = 0;
+	#expectedDurationSec = 0;
+	#lastMessageAt = Date.now();
+
+	#resolveClosed!: () => void;
+	#closed: Promise<void>;
+
+	private constructor(ws: WebSocket, sampleRate: number, events: NovaSessionEvents) {
+		this.#ws = ws;
+		this.sampleRate = sampleRate;
+		this.#events = events;
+		this.#closed = new Promise<void>((resolve) => {
+			this.#resolveClosed = resolve;
+		});
+
+		ws.addEventListener('message', (event: MessageEvent) => {
+			this.#lastMessageAt = Date.now();
+			try {
+				const data = JSON.parse(String(event.data)) as NovaResultMessage;
+				if (data.type !== 'Results') return;
+				if (!this.#detectedLanguage && data.channel?.detected_language) {
+					this.#detectedLanguage = data.channel.detected_language;
+				}
+				const transcript = data.channel?.alternatives?.[0]?.transcript ?? '';
+				if (data.is_final && transcript) {
+					this.#finalParts.push(transcript);
+					this.#pendingFinalParts.push(transcript);
+					if (typeof data.start === 'number' && typeof data.duration === 'number') {
+						this.#lastFinalEndSec = Math.max(this.#lastFinalEndSec, data.start + data.duration);
+					}
+					if (data.speech_final) {
+						const utterance = this.#pendingFinalParts.join(' ').replace(/\s+/g, ' ').trim();
+						this.#pendingFinalParts = [];
+						if (utterance) {
+							this.#events.onFinal?.(utterance, this.#detectedLanguage);
+						}
+					}
+					if (this.#closeStreamSent && isTranscriptionComplete(this.#lastFinalEndSec, this.#expectedDurationSec)) {
+						this.#finish();
+					}
+				} else if (!data.is_final && transcript) {
+					this.#events.onInterim?.(transcript, this.#detectedLanguage);
+				}
+			} catch {
+				// Ignore non-JSON or malformed messages.
+			}
+		});
+		ws.addEventListener('error', () => {
+			this.#socketError ??= new Error('Nova-3 STT WebSocket error');
+			if (!this.#closeStreamSent) this.#finish();
+		});
+		ws.addEventListener('close', () => {
+			if (!this.#closeStreamSent) {
+				this.#socketError ??= new Error('Nova-3 STT WebSocket closed unexpectedly');
+			}
+			this.#finish();
+		});
+	}
+
+	#finish(): void {
+		if (this.#finished) return;
+		this.#finished = true;
+		this.#resolveClosed();
+	}
+
+	static async connect(
+		ai: NovaAiLike,
+		options: { sampleRate?: number; language?: string } = {},
+		events: NovaSessionEvents = {},
+	): Promise<NovaSession> {
+		const sampleRate = options.sampleRate ?? 16_000;
+		const aiInput: Record<string, string> = {
+			encoding: 'linear16',
+			sample_rate: String(sampleRate),
+			interim_results: 'true',
+			detect_language: 'true',
+			smart_format: 'true',
+			punctuate: 'true',
+		};
+		if (options.language) {
+			aiInput.language = options.language;
+		}
+		console.log(
+			`novaTranscriber: connecting model=${NOVA_MODEL} sampleRate=${sampleRate} language=${aiInput.language ?? 'auto-detect'}`,
+		);
+		const ws = await connectNovaSocket(ai, aiInput);
+		ws.accept();
+		return new NovaSession(ws, sampleRate, events);
+	}
+
+	get detectedLanguage(): string | null {
+		return this.#detectedLanguage;
+	}
+
+	async sendPcm(pcm: Uint8Array): Promise<void> {
+		if (this.#socketError) throw this.#socketError;
+		this.#totalPcmBytes += pcm.byteLength;
+		for (let offset = 0; offset < pcm.byteLength; offset += SEND_CHUNK_BYTES) {
+			if (this.#socketError) throw this.#socketError;
+			this.#ws.send(pcm.subarray(offset, offset + SEND_CHUNK_BYTES));
+			await drainSocket(this.#ws);
+		}
+	}
+
+	async finish(): Promise<TranscriptionResult> {
+		// Mono linear16: 2 bytes per sample frame.
+		this.#expectedDurationSec = this.#totalPcmBytes / (this.sampleRate * 2);
+		console.log(
+			`novaTranscriber: finishing expectedDurationSec=${this.#expectedDurationSec.toFixed(1)} ` +
+				`lastFinalEndSec=${this.#lastFinalEndSec.toFixed(1)} finals=${this.#finalParts.length}`,
+		);
+
+		if (this.#expectedDurationSec > 0 && !isTranscriptionComplete(this.#lastFinalEndSec, this.#expectedDurationSec)) {
+			this.#closeStreamSent = true;
+			this.#ws.send(JSON.stringify({ type: 'CloseStream' }));
+
+			// Fallback completion: if the server goes idle after CloseStream
+			// (caught up and waiting for audio that will not come), finish.
+			const armIdleCheck = () => {
+				if (this.#finished) return;
+				setTimeout(() => {
+					if (this.#finished) return;
+					if (this.#finalParts.length > 0 && Date.now() - this.#lastMessageAt >= 20_000) {
+						console.log('novaTranscriber: completing on inactivity after CloseStream');
+						this.#finish();
+					} else {
+						armIdleCheck();
+					}
+				}, 5_000);
+			};
+			armIdleCheck();
+
+			const timeoutMs = Math.min(900_000, Math.max(SOCKET_CLOSE_TIMEOUT_MS, this.#expectedDurationSec * 2000));
+			const timeout = new Promise<never>((_, reject) => {
+				setTimeout(() => reject(new Error('Timed out waiting for Nova-3 to finish')), timeoutMs);
+			});
+			await Promise.race([this.#closed, timeout]);
+		}
+		if (this.#socketError && this.#finalParts.length === 0) {
+			throw this.#socketError;
+		}
+
+		const fullTranscript = this.#finalParts.join(' ').replace(/\s+/g, ' ').trim();
+		console.log(
+			`novaTranscriber: done finalParts=${this.#finalParts.length} transcriptChars=${fullTranscript.length} detectedLanguage=${this.#detectedLanguage ?? 'unknown'}`,
+		);
+		return {
+			fullTranscript,
+			detectedLanguage: this.#detectedLanguage,
+		};
+	}
+
+	close(): void {
+		try {
+			this.#ws.close();
+		} catch {
+			// Socket may already be closed.
+		}
+	}
+}
+
 export async function transcribeSegmentsWithNova(
 	input: TranscribeSegmentsInput,
 	env: Env,
@@ -156,144 +339,27 @@ export async function transcribeSegmentsWithNova(
 		throw new Error('No segments provided for Nova-3 transcription');
 	}
 
-	const aiInput: Record<string, string> = {
-		encoding: 'linear16',
-		sample_rate: String(sampleRate),
-		interim_results: 'true',
-		detect_language: 'true',
-		smart_format: 'true',
-		punctuate: 'true',
-	};
-	if (input.language) {
-		aiInput.language = input.language;
-	}
-
 	console.log(
-		`novaTranscriber: connecting model=${NOVA_MODEL} segments=${segments.length} sampleRate=${sampleRate} language=${aiInput.language ?? 'auto-detect'}`,
+		`novaTranscriber: connecting model=${NOVA_MODEL} segments=${segments.length} sampleRate=${sampleRate} language=${input.language ?? 'auto-detect'}`,
 	);
 	const ai = env.AI as unknown as NovaAiLike;
-	const ws = await connectNovaSocket(ai, aiInput);
-	ws.accept();
-
-	const finalParts: string[] = [];
-	let detectedLanguage: string | null = null;
-	let socketError: Error | null = null;
-	let closeStreamSent = false;
-	let finished = false;
-	let totalPcmBytes = 0;
-	let lastFinalEndSec = 0;
-	let expectedDurationSec = 0;
-	let lastMessageAt = Date.now();
-
-	let resolveClosed!: () => void;
-	const closed = new Promise<void>((resolve) => {
-		resolveClosed = resolve;
-	});
-	const finish = () => {
-		if (finished) return;
-		finished = true;
-		resolveClosed();
-	};
-
-	ws.addEventListener('message', (event: MessageEvent) => {
-		lastMessageAt = Date.now();
-		try {
-			const data = JSON.parse(String(event.data)) as NovaResultMessage;
-			if (data.type !== 'Results') return;
-			if (!detectedLanguage && data.channel?.detected_language) {
-				detectedLanguage = data.channel.detected_language;
-			}
-			const transcript = data.channel?.alternatives?.[0]?.transcript ?? '';
-			if (data.is_final && transcript) {
-				finalParts.push(transcript);
-				if (typeof data.start === 'number' && typeof data.duration === 'number') {
-					lastFinalEndSec = Math.max(lastFinalEndSec, data.start + data.duration);
-				}
-				if (closeStreamSent && isTranscriptionComplete(lastFinalEndSec, expectedDurationSec)) {
-					finish();
-				}
-			}
-		} catch {
-			// Ignore non-JSON or malformed messages.
-		}
-	});
-	ws.addEventListener('error', () => {
-		socketError ??= new Error('Nova-3 STT WebSocket error');
-		if (!closeStreamSent) finish();
-	});
-	ws.addEventListener('close', () => {
-		if (!closeStreamSent) {
-			socketError ??= new Error('Nova-3 STT WebSocket closed unexpectedly');
-		}
-		finish();
-	});
+	const session = await NovaSession.connect(ai, { sampleRate, language: input.language });
 
 	try {
 		for (const segment of segments) {
-			if (socketError) throw socketError;
 			const audioResponse = await fetch(segment.url, { redirect: 'follow' });
 			if (!audioResponse.ok) {
 				throw new Error(`Failed to fetch audio segment ${segment.index}: ${audioResponse.status}`);
 			}
 			const pcm = extractPcmData(new Uint8Array(await audioResponse.arrayBuffer()));
 			console.log(`novaTranscriber: segment ${segment.index} fetched pcmBytes=${pcm.byteLength}`);
-			totalPcmBytes += pcm.byteLength;
-			for (let offset = 0; offset < pcm.byteLength; offset += SEND_CHUNK_BYTES) {
-				if (socketError) throw socketError;
-				ws.send(pcm.subarray(offset, offset + SEND_CHUNK_BYTES));
-				await drainSocket(ws);
-			}
+			await session.sendPcm(pcm);
 		}
-
-		// Mono linear16: 2 bytes per sample frame.
-		expectedDurationSec = totalPcmBytes / (sampleRate * 2);
 		console.log(
-			`novaTranscriber: all segments pumped pcmBytes=${totalPcmBytes} expectedDurationSec=${expectedDurationSec.toFixed(1)} lastFinalEndSec=${lastFinalEndSec.toFixed(1)} finals=${finalParts.length}`,
+			`novaTranscriber: all segments pumped segments=${segments.length}`,
 		);
-
-		if (!isTranscriptionComplete(lastFinalEndSec, expectedDurationSec)) {
-			closeStreamSent = true;
-			ws.send(JSON.stringify({ type: 'CloseStream' }));
-
-			// Fallback completion: if the server goes idle after CloseStream
-			// (caught up and waiting for audio that will not come), finish.
-			const armIdleCheck = () => {
-				if (finished) return;
-				setTimeout(() => {
-					if (finished) return;
-					if (finalParts.length > 0 && Date.now() - lastMessageAt >= 20_000) {
-						console.log('novaTranscriber: completing on inactivity after CloseStream');
-						finish();
-					} else {
-						armIdleCheck();
-					}
-				}, 5_000);
-			};
-			armIdleCheck();
-
-			const timeoutMs = Math.min(900_000, Math.max(SOCKET_CLOSE_TIMEOUT_MS, expectedDurationSec * 2000));
-			const timeout = new Promise<never>((_, reject) => {
-				setTimeout(() => reject(new Error('Timed out waiting for Nova-3 to finish')), timeoutMs);
-			});
-			await Promise.race([closed, timeout]);
-		}
-		if (socketError && finalParts.length === 0) {
-			throw socketError;
-		}
+		return await session.finish();
 	} finally {
-		try {
-			ws.close();
-		} catch {
-			// Socket may already be closed.
-		}
+		session.close();
 	}
-
-	const fullTranscript = finalParts.join(' ').replace(/\s+/g, ' ').trim();
-	console.log(
-		`novaTranscriber: done finalParts=${finalParts.length} transcriptChars=${fullTranscript.length} detectedLanguage=${detectedLanguage ?? 'unknown'}`,
-	);
-	return {
-		fullTranscript,
-		detectedLanguage,
-	};
 }
