@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { connectNovaSocket, extractPcmData, isTranscriptionComplete, NovaSession } from '../src/novaTranscriber';
+import {
+	connectNovaSocket,
+	extractDetectedLanguage,
+	extractPcmData,
+	isTranscriptionComplete,
+	NovaSession,
+} from '../src/novaTranscriber';
 
 type NovaAiLike = Parameters<typeof connectNovaSocket>[0];
 
@@ -140,6 +146,41 @@ describe('connectNovaSocket', () => {
 
 		await expect(connectNovaSocket(ai, {}, [0, 0])).rejects.toThrow('did not return a WebSocket');
 		expect(calls).toBe(3);
+	});
+});
+
+describe('extractDetectedLanguage', () => {
+	it('reads channel.detected_language', () => {
+		expect(extractDetectedLanguage({ channel: { detected_language: 'en' } })).toBe('en');
+	});
+
+	it('reads a per-alternative language string', () => {
+		expect(
+			extractDetectedLanguage({ channel: { alternatives: [{ transcript: 'hola', language: 'es' }] } }),
+		).toBe('es');
+	});
+
+	it('reads Nova-3 multilingual languages ranked by confidence', () => {
+		expect(
+			extractDetectedLanguage({
+				channel: {
+					alternatives: [
+						{
+							transcript: 'namaste',
+							languages: [
+								{ language: 'en', confidence: 0.2 },
+								{ language: 'hi', confidence: 0.9 },
+							],
+						},
+					],
+				},
+			}),
+		).toBe('hi');
+	});
+
+	it('returns null when no language field is present', () => {
+		expect(extractDetectedLanguage({ channel: { alternatives: [{ transcript: 'hello' }] } })).toBeNull();
+		expect(extractDetectedLanguage({})).toBeNull();
 	});
 });
 

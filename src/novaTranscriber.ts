@@ -78,10 +78,56 @@ interface NovaResultMessage {
 	duration?: number;
 	is_final?: boolean;
 	speech_final?: boolean;
+	detected_language?: string;
+	language?: string;
 	channel?: {
 		detected_language?: string;
-		alternatives?: Array<{ transcript?: string }>;
+		language?: string;
+		alternatives?: Array<{
+			transcript?: string;
+			language?: string;
+			languages?: Array<{ language?: string; confidence?: number } | string>;
+		}>;
 	};
+}
+
+function languageFromValue(value: unknown): string | null {
+	if (typeof value === 'string' && value.trim()) return value.trim();
+	if (Array.isArray(value)) {
+		// Ranked language lists (Nova-3 multilingual) carry confidence;
+		// entries without it keep their relative order.
+		const ranked = [...value].sort(
+			(a, b) =>
+				((b as { confidence?: number })?.confidence ?? 0) - ((a as { confidence?: number })?.confidence ?? 0),
+		);
+		for (const entry of ranked) {
+			const found = languageFromValue(entry);
+			if (found) return found;
+		}
+		return null;
+	}
+	if (value && typeof value === 'object') {
+		return languageFromValue((value as { language?: unknown }).language);
+	}
+	return null;
+}
+
+/**
+ * Detected language can surface in several places depending on transport:
+ * `channel.detected_language` (prerecorded style), a per-alternative
+ * `language`, or Nova-3 multilingual `languages` ranked by confidence.
+ * Check them all so a shape change upstream does not silently drop it.
+ */
+export function extractDetectedLanguage(data: NovaResultMessage): string | null {
+	const alternative = data.channel?.alternatives?.[0];
+	return (
+		languageFromValue(data.channel?.detected_language) ??
+		languageFromValue(data.detected_language) ??
+		languageFromValue(alternative?.language) ??
+		languageFromValue(alternative?.languages) ??
+		languageFromValue(data.channel?.language) ??
+		languageFromValue(data.language)
+	);
 }
 
 /**
@@ -185,6 +231,7 @@ export class NovaSession {
 	#lastFinalEndSec = 0;
 	#expectedDurationSec = 0;
 	#lastMessageAt = Date.now();
+	#loggedResultShape = false;
 
 	#resolveClosed!: () => void;
 	#closed: Promise<void>;
@@ -202,8 +249,18 @@ export class NovaSession {
 			try {
 				const data = JSON.parse(String(event.data)) as NovaResultMessage;
 				if (data.type !== 'Results') return;
-				if (!this.#detectedLanguage && data.channel?.detected_language) {
-					this.#detectedLanguage = data.channel.detected_language;
+				if (!this.#loggedResultShape) {
+					this.#loggedResultShape = true;
+					// Keys only, never transcript content: pinpoints where (or
+					// whether) this transport exposes the detected language.
+					console.log(
+						`novaTranscriber: result shape top=[${Object.keys(data).join(',')}] ` +
+							`channel=[${Object.keys(data.channel ?? {}).join(',')}] ` +
+							`alternative=[${Object.keys(data.channel?.alternatives?.[0] ?? {}).join(',')}]`,
+					);
+				}
+				if (!this.#detectedLanguage) {
+					this.#detectedLanguage = extractDetectedLanguage(data);
 				}
 				const transcript = data.channel?.alternatives?.[0]?.transcript ?? '';
 				if (data.is_final && transcript) {
