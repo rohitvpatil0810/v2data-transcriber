@@ -99,12 +99,26 @@ export function isTranscriptionComplete(lastFinalEndSec: number, expectedDuratio
  * the AI binding returns a response without a socket. Without this, a
  * single failed allocation fails the whole transcription.
  */
+async function describeConnectFailure(candidate: unknown): Promise<string> {
+	const response = candidate as { status?: number; text?: () => Promise<string> };
+	const status = response?.status ?? 'unknown';
+	let body = '';
+	try {
+		if (typeof response?.text === 'function') {
+			body = (await response.text()).replace(/\s+/g, ' ').trim().slice(0, 500);
+		}
+	} catch {
+		// Best-effort diagnostics only; the status alone is still useful.
+	}
+	return body ? `status=${status} body=${body}` : `status=${status}`;
+}
+
 export async function connectNovaSocket(
 	ai: NovaAiLike,
 	input: Record<string, string>,
 	retryDelaysMs: number[] = [2_000, 5_000, 10_000, 20_000],
 ): Promise<WebSocket> {
-	let lastStatus: unknown = 'unknown';
+	let lastDetail: unknown = 'unknown';
 	for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
 		try {
 			const connectResponse = await ai.run(NOVA_MODEL, input, { websocket: true });
@@ -120,12 +134,12 @@ export async function connectNovaSocket(
 				}
 				return ws;
 			}
-			lastStatus = candidate?.status ?? 'unknown';
+			lastDetail = await describeConnectFailure(candidate);
 			console.log(
-				`novaTranscriber: connect attempt ${attempt + 1} returned no WebSocket (status=${lastStatus})`,
+				`novaTranscriber: connect attempt ${attempt + 1} returned no WebSocket (${lastDetail})`,
 			);
 		} catch (error) {
-			lastStatus = String(error);
+			lastDetail = String(error);
 			console.log(`novaTranscriber: connect attempt ${attempt + 1} threw: ${String(error)}`);
 		}
 		const delay = retryDelaysMs[attempt];
@@ -133,7 +147,7 @@ export async function connectNovaSocket(
 			await new Promise((resolve) => setTimeout(resolve, delay));
 		}
 	}
-	throw new Error(`Nova-3 STT did not return a WebSocket after ${retryDelaysMs.length + 1} attempts (last status: ${lastStatus})`);
+	throw new Error(`Nova-3 STT did not return a WebSocket after ${retryDelaysMs.length + 1} attempts (last failure: ${lastDetail})`);
 }
 
 async function drainSocket(ws: WebSocket): Promise<void> {

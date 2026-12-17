@@ -105,6 +105,30 @@ describe('connectNovaSocket', () => {
 		expect(calls).toBe(2);
 	});
 
+	it('logs the exact upstream error body on failed attempts', async () => {
+		const logs: string[] = [];
+		const originalLog = console.log;
+		console.log = (...args: unknown[]) => logs.push(args.join(' '));
+		try {
+			let calls = 0;
+			const ai: NovaAiLike = {
+				run: async () => {
+					calls++;
+					return calls === 1
+						? { status: 429, text: async () => '{"success":false,"errors":[{"code":4290,"message":"quota exceeded for today"}]}' }
+						: { status: 429, text: async () => '{"success":false}' };
+				},
+			};
+
+			await expect(connectNovaSocket(ai, {}, [0])).rejects.toThrow('did not return a WebSocket');
+		} finally {
+			console.log = originalLog;
+		}
+		expect(logs.join('\n')).toContain(
+			'status=429 body={"success":false,"errors":[{"code":4290,"message":"quota exceeded for today"}]}',
+		);
+	});
+
 	it('throws after exhausting attempts', async () => {
 		let calls = 0;
 		const ai: NovaAiLike = {
