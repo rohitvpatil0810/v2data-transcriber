@@ -6,6 +6,8 @@ A Cloudflare Worker project for transcribing audio data and generate structured 
 
 This project uses Cloudflare Workers to transcribe audio data. It leverages the `audioTranscriber` and `structuredNotesGenerator` modules to perform the transcription and generate structured notes.
 
+It also relays live recordings: the backend connects to the `/live` WebSocket endpoint, streams PCM audio from the browser through the worker to Nova-3, and receives interim and final transcript events back. On stop, the worker finishes the transcript, generates a title and structured notes, and sends one final `complete` message.
+
 ## Getting Started
 
 To get started with this project, follow these steps:
@@ -58,6 +60,16 @@ If everything is set up correctly, you should receive a response with a JSON bod
 }
 ```
 
+## Live Relay Endpoint (`/live`)
+
+Connect with a WebSocket upgrade and the `X-API-Key` header set to `SECRET_API_KEY`.
+
+- Send binary PCM frames (16 kHz, mono, LINEAR16), then `{"type":"stop"}` when finished.
+- Receive `{"type":"interim",...}` and `{"type":"final",...}` transcript events while recording.
+- On stop, receive one `{"type":"complete","title":...,"structuredNotes":...,"fullTranscript":...,"detectedLanguage":...}` message, or `{"type":"error",...}` on failure.
+
+The upgrade completes immediately; the Nova-3 connection runs in the background with retries while incoming audio buffers, so a slow upstream connect never hangs the upgrade request.
+
 ## Deployment
 
 To deploy the worker to Cloudflare, run `npm run deploy`.
@@ -66,5 +78,7 @@ To deploy the worker to Cloudflare, run `npm run deploy`.
 
 This project uses the following modules:
 
-- `audioTranscriber`: responsible for transcribing audio data.
+- `audioTranscriber`: responsible for transcribing uploaded audio data.
+- `novaTranscriber`: reusable Nova-3 streaming session used by segmented uploads and the live relay.
+- `liveRelay`: the `/live` WebSocket relay between the backend and Nova-3.
 - `structuredNotesGenerator`: generates structured notes from the transcribed data.
