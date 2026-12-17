@@ -81,16 +81,20 @@ export async function handleLiveUpgrade(request: Request, env: Env, ctx: Executi
 						const { fullTranscript, detectedLanguage } = await session.finish();
 						const { title, structuredNotes } = await generateStructuredNotes(fullTranscript, env);
 						sendJson({ type: 'complete', title, structuredNotes, fullTranscript, detectedLanguage });
+						console.log(
+							`liveRelay: complete sent titleLength=${title.length} notesLength=${structuredNotes.length} ` +
+								`transcriptChars=${fullTranscript.length} detectedLanguage=${detectedLanguage ?? 'unknown'}`,
+						);
 					} catch (error) {
 						console.log(`liveRelay: finish failed: ${String(error)}`);
 						sendJson({ type: 'error', message: 'Transcription failed' });
 					} finally {
 						session.close();
-						try {
-							server.close();
-						} catch {
-							// Socket may already be closed.
-						}
+						// Deliberately do not close the client socket here: closing
+						// immediately after sendJson can drop the completion message
+						// before it flushes to the backend. The backend closes its
+						// worker socket during cleanup after persisting the note,
+						// which closes this side via the server close event.
 					}
 				})();
 				ctx.waitUntil(done);
